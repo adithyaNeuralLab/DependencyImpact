@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "DependencyImpact"
-version = "0.1.0"
+version = "1.0.0"
 description = "Automated Dependency Change Analyzer: scans Python projects on dependency updates, identifies breaking changes, checks affected functions, detects deprecated APIs, and generates compatibility reports with suggested fixes."
 readme = "README.md"
 requires-python = ">=3.10"

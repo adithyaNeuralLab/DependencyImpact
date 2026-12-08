@@ -343,6 +343,13 @@ def extract_api_from_source(
                         )
 
             elif isinstance(node, ast.Assign):
+                # Skip typing helper variables (e.g. T = TypeVar("T"), P = ParamSpec("P"))
+                rhs_unparsed = _unparse_safe(node.value) or ""
+                if any(
+                    tok in rhs_unparsed
+                    for tok in ("TypeVar(", "ParamSpec(", "TypeVarTuple(", "NewType(")
+                ):
+                    continue
                 for t in node.targets:
                     if isinstance(t, ast.Name) and t.id != "__all__":
                         if t.id.startswith("_") and (explicit_all is None or t.id not in explicit_all):

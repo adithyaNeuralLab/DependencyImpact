@@ -1,4 +1,4 @@
-"""Core impact analyzer matching API changes against project AST usages."""
+"""Core impact analyzer matching API changes against project AST & semantic usages."""
 
 from __future__ import annotations
 
@@ -11,7 +11,11 @@ from .api_extractor import (
     load_api_snapshot,
 )
 from .ast_scanner import ScanResult, get_transitive_callers, scan_project
+from .changelog_intel import enrich_api_changes_with_docs
+from .config import DependencyImpactConfig, load_config
 from .diff_engine import diff_api_snapshots, extract_deprecations_from_snapshot
+from .health_and_supply_chain import audit_licenses
+from .history_and_sim import compute_configurable_risk_score, record_scan_history
 from .manifest import (
     detect_git_dependency_changes,
     diff_dependencies,
@@ -31,7 +35,12 @@ from .models import (
     Severity,
     UsageKind,
 )
+from .performance import scan_project_parallel
+from .plugins import DEFAULT_REGISTRY
+from .recommender import recommend_upgrades
 from .rules import get_matching_rules
+from .security import scan_vulnerabilities
+from .semantic_analyzer import scan_semantic_patterns
 
 
 def _build_replacement_snippet(usage: ProjectUsage, change: ApiChange) -> str | None:
@@ -62,10 +71,8 @@ def _build_replacement_snippet(usage: ProjectUsage, change: ApiChange) -> str | 
 def _matches_symbol(usage: ProjectUsage, change: ApiChange) -> bool:
     if usage.symbol == change.symbol:
         return True
-    # Calls to ClassName(...) invoke ClassName.__init__
     if usage.usage_kind == UsageKind.CALL and change.symbol == f"{usage.symbol}.__init__":
         return True
-    # Removed module/class affects sub-symbol usages (e.g. pkg.old_mod.fn)
     if change.change_kind in (ApiChangeKind.REMOVED, ApiChangeKind.DEPRECATED):
         if usage.symbol.startswith(f"{change.symbol}."):
             return True
@@ -77,7 +84,6 @@ def _evaluate_call_compatibility(
     change: ApiChange,
     new_snapshot: ApiSnapshot | None,
 ) -> tuple[bool, str, Severity]:
-    """Return (is_affected, confidence, effective_severity) for a usage against an ApiChange."""
     kind = change.change_kind
 
     if kind in (ApiChangeKind.REMOVED, ApiChangeKind.RENAMED, ApiChangeKind.BEHAVIOR_CHANGED):
@@ -99,7 +105,7 @@ def _evaluate_call_compatibility(
         if usage.usage_kind != UsageKind.CALL:
             return False, "low", change.severity
         if change.affected_param and change.affected_param in usage.keyword_args:
-            return True, "high", change.severity
+            return True, "high", Severity.BREAKING
         if usage.has_double_star_kwargs:
             return True, "medium", Severity.WARNING
         if new_snapshot and change.symbol in new_snapshot.symbols:
@@ -120,7 +126,6 @@ def _evaluate_call_compatibility(
             return False, "high", change.severity
         if usage.has_double_star_kwargs or usage.has_star_args:
             return True, "medium", Severity.WARNING
-        # Check if positional args cover all required parameters in new signature
         if new_snapshot and change.symbol in new_snapshot.symbols:
             sym = new_snapshot.symbols[change.symbol]
             pos_params = [
@@ -137,7 +142,6 @@ def _evaluate_call_compatibility(
         if usage.usage_kind != UsageKind.CALL:
             return False, "low", change.severity
         if kind == ApiChangeKind.PARAM_REORDERED and usage.positional_arg_count == 0:
-            # Pure keyword call is immune to positional reordering
             return False, "high", change.severity
         if change.affected_param and "keyword-only" in change.description:
             if change.affected_param in usage.keyword_args:
@@ -176,31 +180,36 @@ def analyze_project(
     source_pairs: dict[str, tuple[str | Path, str | Path]] | None = None,
     git_base: str | None = None,
     include_installed_deprecations: bool = True,
+    include_semantic: bool = True,
+    include_security: bool = False,
+    include_licenses: bool = False,
+    include_recommendations: bool = False,
+    record_history: bool = False,
+    offline: bool | None = None,
+    config: DependencyImpactConfig | None = None,
 ) -> CompatibilityReport:
-    """Analyze a project for breaking changes, affected functions, and deprecated APIs.
-
-    Auto-detection order when `dependency_changes` is not explicitly provided:
-    1. Compare current project manifests against saved baseline `.dependency_impact/state.json`.
-    2. If no baseline exists and `git_base` is set (or git repo is present), compare against git.
-    """
+    """Analyze a project for breaking changes, affected functions, CVEs, licenses, and fixes."""
     root = Path(project_root).resolve()
+    cfg = config or load_config(root)
+    is_offline = cfg.offline if offline is None else offline
+
     old_snaps = {normalize_package_name(k): v for k, v in (old_snapshots or {}).items()}
     new_snaps = {normalize_package_name(k): v for k, v in (new_snapshots or {}).items()}
     src_pairs = {normalize_package_name(k): v for k, v in (source_pairs or {}).items()}
 
-    # 1. Determine dependency changes
-    dep_changes: list[DependencyChange]
+    current_deps = parse_project_manifests(root)
+
     if dependency_changes is not None:
         dep_changes = list(dependency_changes)
     else:
-        current_deps = parse_project_manifests(root)
         saved_deps = load_saved_state(root)
         if saved_deps:
             dep_changes = diff_dependencies(saved_deps, current_deps)
         else:
             dep_changes = detect_git_dependency_changes(root, base_ref=git_base or "HEAD~1")
 
-    # 2. Collect API changes for each changed dependency (or all source pairs)
+    dep_changes = [dc for dc in dep_changes if not cfg.is_ignored_package(dc.package)]
+
     all_api_changes: list[ApiChange] = []
     target_packages: list[str] = [dc.package for dc in dep_changes]
     for k in src_pairs:
@@ -209,7 +218,6 @@ def analyze_project(
 
     for dc in dep_changes:
         norm = normalize_package_name(dc.package)
-
         if dc.change_type == ChangeType.REMOVED:
             all_api_changes.append(
                 ApiChange(
@@ -244,7 +252,6 @@ def analyze_project(
         elif new_snap is not None and include_installed_deprecations:
             all_api_changes.extend(extract_deprecations_from_snapshot(new_snap))
 
-        # Apply built-in and custom migration rules
         all_api_changes.extend(
             get_matching_rules(
                 dc.package,
@@ -254,7 +261,6 @@ def analyze_project(
             )
         )
 
-    # Also handle source_pairs passed without explicit DependencyChange
     for norm, (old_dir, new_dir) in src_pairs.items():
         if any(normalize_package_name(dc.package) == norm for dc in dep_changes):
             continue
@@ -263,17 +269,36 @@ def analyze_project(
         new_snaps[norm] = new_snap
         all_api_changes.extend(diff_api_snapshots(old_snap, new_snap))
 
-    all_api_changes = _dedupe_api_changes(all_api_changes)
+    # Plugin migration rules
+    for p_rule in DEFAULT_REGISTRY.migration_rules:
+        if isinstance(p_rule, ApiChange):
+            all_api_changes.append(p_rule)
 
-    # 3. Scan project AST for usages of target packages
+    all_api_changes = [
+        c for c in _dedupe_api_changes(all_api_changes) if not cfg.is_ignored_symbol(c.symbol)
+    ]
+
+    if not is_offline and all_api_changes:
+        enrich_api_changes_with_docs(all_api_changes, offline=False)
+
     scan_targets = target_packages if target_packages else None
-    scan_res: ScanResult = scan_project(root, target_packages=scan_targets)
+    if cfg.parallel:
+        scan_res: ScanResult = scan_project_parallel(
+            root, target_packages=scan_targets, max_workers=cfg.max_workers, use_cache=True
+        )
+    else:
+        scan_res = scan_project(root, target_packages=scan_targets)
 
-    # 4. Match usages against API changes
+    all_usages = list(scan_res.usages)
+    if include_semantic:
+        all_usages.extend(scan_semantic_patterns(root, target_packages=scan_targets))
+
     findings: list[ImpactFinding] = []
     seen_finding_keys: set[tuple[str, int, str, str]] = set()
 
-    for usage in scan_res.usages:
+    for usage in all_usages:
+        if cfg.is_ignored_path(usage.file_path):
+            continue
         usage_norm = normalize_package_name(usage.package)
         new_snap = new_snaps.get(usage_norm)
 
@@ -316,12 +341,21 @@ def analyze_project(
                     code_snippet=usage.snippet,
                     replacement_snippet=_build_replacement_snippet(usage, change),
                     confidence=confidence,
+                    owner=cfg.get_owner(usage.file_path, change.package),
+                    doc_url=change.doc_url,
                 )
             )
 
-    # Sort findings: breaking first, then warning, then file/line
-    sev_rank = {Severity.BREAKING: 0, Severity.WARNING: 1, Severity.INFO: 2}
-    findings.sort(key=lambda f: (sev_rank[f.severity], f.file_path, f.line, f.symbol))
+    sev_rank = {
+        Severity.CRITICAL: 0,
+        Severity.BREAKING: 1,
+        Severity.HIGH: 2,
+        Severity.WARNING: 3,
+        Severity.MEDIUM: 4,
+        Severity.LOW: 5,
+        Severity.INFO: 6,
+    }
+    findings.sort(key=lambda f: (sev_rank.get(f.severity, 9), f.file_path, f.line, f.symbol))
 
     affected_funcs = sorted(
         {
@@ -332,26 +366,62 @@ def analyze_project(
         }
     )
 
-    breaking_n = sum(1 for f in findings if f.severity == Severity.BREAKING)
-    warning_n = sum(1 for f in findings if f.severity == Severity.WARNING)
-    major_bumps = sum(1 for dc in dep_changes if dc.change_type == ChangeType.MAJOR)
+    vulns = (
+        scan_vulnerabilities(current_deps, project_root=root, offline=is_offline)
+        if include_security and current_deps
+        else []
+    )
+    licenses = (
+        audit_licenses(current_deps, policy=cfg.policy)
+        if include_licenses and current_deps
+        else []
+    )
+    used_by_pkg: dict[str, set[str]] = {}
+    for u in all_usages:
+        used_by_pkg.setdefault(normalize_package_name(u.package), set()).add(u.symbol)
+    recs = (
+        recommend_upgrades(
+            current_deps,
+            vulnerabilities=vulns,
+            project_root=root,
+            offline=is_offline,
+            used_symbols_by_pkg=used_by_pkg,
+        )
+        if include_recommendations and current_deps
+        else []
+    )
 
-    risk_score = min(100, breaking_n * 25 + warning_n * 8 + major_bumps * 5)
-    if breaking_n > 0:
-        status = "breaking"
-    elif warning_n > 0:
-        status = "warnings"
-    else:
-        status = "compatible"
-
-    return CompatibilityReport(
+    report = CompatibilityReport(
         project_root=str(root),
         dependency_changes=dep_changes,
         api_changes=all_api_changes,
         findings=findings,
+        vulnerabilities=vulns,
+        license_findings=licenses,
+        recommendations=recs,
         files_scanned=scan_res.files_scanned,
-        usages_found=len(scan_res.usages),
+        usages_found=len(all_usages),
         affected_functions=affected_funcs,
-        compatibility_status=status,
-        risk_score=risk_score,
     )
+
+    risk_score, risk_breakdown = compute_configurable_risk_score(
+        report,
+        weights=cfg.risk_weights,
+        critical_packages=cfg.policy.critical_packages,
+    )
+    report.risk_score = risk_score
+    report.risk_breakdown = risk_breakdown
+
+    has_crit_cve = any(v.severity.upper() in ("CRITICAL", "HIGH") for v in vulns)
+    has_bad_lic = any(l.status == "incompatible" for l in licenses)
+    if report.breaking_count > 0 or has_crit_cve or has_bad_lic:
+        report.compatibility_status = "breaking"
+    elif report.warning_count > 0 or vulns:
+        report.compatibility_status = "warnings"
+    else:
+        report.compatibility_status = "compatible"
+
+    if record_history:
+        report.metadata["history"] = record_scan_history(root, report)
+
+    return report

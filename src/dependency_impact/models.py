@@ -11,8 +11,12 @@ from typing import Any
 class Severity(str, Enum):
     """Impact severity levels."""
 
+    CRITICAL = "critical"
     BREAKING = "breaking"
+    HIGH = "high"
     WARNING = "warning"
+    MEDIUM = "medium"
+    LOW = "low"
     INFO = "info"
 
 
@@ -51,6 +55,11 @@ class UsageKind(str, Enum):
     CALL = "call"
     ATTRIBUTE = "attribute"
     INHERITANCE = "inheritance"
+    DYNAMIC_IMPORT = "dynamic_import"
+    REFLECTION = "reflection"
+    MONKEY_PATCH = "monkey_patch"
+    DECORATOR = "decorator"
+    PLUGIN = "plugin"
 
 
 @dataclass
@@ -62,6 +71,9 @@ class DependencySpec:
     version_spec: str = ""
     pinned_version: str = ""
     source: str = ""
+    ecosystem: str = "pypi"
+    is_dev: bool = False
+    workspace: str = ""
 
 
 @dataclass
@@ -73,6 +85,7 @@ class DependencyChange:
     new_version: str | None = None
     change_type: ChangeType = ChangeType.UNKNOWN
     source_file: str = ""
+    ecosystem: str = "pypi"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -85,7 +98,7 @@ class ParameterSpec:
     """Function/method parameter specification."""
 
     name: str
-    kind: str = "POSITIONAL_OR_KEYWORD"  # POSITIONAL_ONLY, POSITIONAL_OR_KEYWORD, VAR_POSITIONAL, KEYWORD_ONLY, VAR_KEYWORD
+    kind: str = "POSITIONAL_OR_KEYWORD"
     has_default: bool = False
     default_repr: str | None = None
     annotation: str | None = None
@@ -120,7 +133,7 @@ class SymbolSpec:
     """Public API symbol specification extracted from source or runtime."""
 
     qualname: str
-    kind: str  # function, class, method, attribute, module
+    kind: str
     parameters: list[ParameterSpec] = field(default_factory=list)
     return_annotation: str | None = None
     bases: list[str] = field(default_factory=list)
@@ -201,6 +214,7 @@ class ApiChange:
     affected_param: str | None = None
     old_version: str | None = None
     new_version: str | None = None
+    doc_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -226,6 +240,7 @@ class ProjectUsage:
     has_star_args: bool = False
     has_double_star_kwargs: bool = False
     snippet: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def qualified_enclosing(self) -> str:
@@ -257,13 +272,69 @@ class ImpactFinding:
     suggested_fix: str = ""
     code_snippet: str = ""
     replacement_snippet: str | None = None
-    confidence: str = "high"  # high, medium, low
+    confidence: str = "high"
+    owner: str | None = None
+    doc_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["severity"] = self.severity.value
         data["change_kind"] = self.change_kind.value
         return data
+
+
+@dataclass
+class VulnerabilityFinding:
+    """Security vulnerability or advisory affecting a dependency."""
+
+    advisory_id: str
+    package: str
+    installed_version: str
+    severity: str  # CRITICAL, HIGH, MEDIUM, LOW
+    cvss_score: float | None = None
+    summary: str = ""
+    fixed_versions: list[str] = field(default_factory=list)
+    source: str = "OSV"
+    is_transitive: bool = False
+    via_package: str | None = None
+    references: list[str] = field(default_factory=list)
+    is_malicious: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LicenseFinding:
+    """License audit finding for a dependency."""
+
+    package: str
+    license_name: str
+    spdx_id: str
+    status: str  # compatible, warning, incompatible, unknown
+    reason: str = ""
+    is_transitive: bool = False
+    previous_license: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class UpgradeRecommendation:
+    """Recommended safest upgrade target for a dependency."""
+
+    package: str
+    current_version: str
+    recommended_version: str
+    latest_version: str
+    safety_score: int  # 0-100
+    reason: str
+    fixes_vulnerabilities: list[str] = field(default_factory=list)
+    estimated_breaking_changes: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -277,23 +348,36 @@ class CompatibilityReport:
     dependency_changes: list[DependencyChange] = field(default_factory=list)
     api_changes: list[ApiChange] = field(default_factory=list)
     findings: list[ImpactFinding] = field(default_factory=list)
+    vulnerabilities: list[VulnerabilityFinding] = field(default_factory=list)
+    license_findings: list[LicenseFinding] = field(default_factory=list)
+    recommendations: list[UpgradeRecommendation] = field(default_factory=list)
     files_scanned: int = 0
     usages_found: int = 0
     affected_functions: list[str] = field(default_factory=list)
-    compatibility_status: str = "compatible"  # compatible, warnings, breaking
-    risk_score: int = 0  # 0-100
+    compatibility_status: str = "compatible"
+    risk_score: int = 0
+    risk_breakdown: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def breaking_count(self) -> int:
-        return sum(1 for f in self.findings if f.severity == Severity.BREAKING)
+        return sum(
+            1
+            for f in self.findings
+            if f.severity in (Severity.BREAKING, Severity.CRITICAL, Severity.HIGH)
+        )
 
     @property
     def warning_count(self) -> int:
-        return sum(1 for f in self.findings if f.severity == Severity.WARNING)
+        return sum(
+            1 for f in self.findings if f.severity in (Severity.WARNING, Severity.MEDIUM)
+        )
 
     @property
     def info_count(self) -> int:
-        return sum(1 for f in self.findings if f.severity == Severity.INFO)
+        return sum(
+            1 for f in self.findings if f.severity in (Severity.INFO, Severity.LOW)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -301,6 +385,7 @@ class CompatibilityReport:
             "generated_at": self.generated_at,
             "compatibility_status": self.compatibility_status,
             "risk_score": self.risk_score,
+            "risk_breakdown": self.risk_breakdown,
             "summary": {
                 "dependencies_changed": len(self.dependency_changes),
                 "api_changes_detected": len(self.api_changes),
@@ -310,10 +395,18 @@ class CompatibilityReport:
                 "breaking_findings": self.breaking_count,
                 "warning_findings": self.warning_count,
                 "info_findings": self.info_count,
+                "vulnerabilities_found": len(self.vulnerabilities),
+                "license_issues": sum(
+                    1 for l in self.license_findings if l.status in ("incompatible", "warning")
+                ),
                 "affected_functions_count": len(self.affected_functions),
             },
             "dependency_changes": [d.to_dict() for d in self.dependency_changes],
             "api_changes": [a.to_dict() for a in self.api_changes],
             "affected_functions": self.affected_functions,
             "findings": [f.to_dict() for f in self.findings],
+            "vulnerabilities": [v.to_dict() for v in self.vulnerabilities],
+            "license_findings": [l.to_dict() for l in self.license_findings],
+            "recommendations": [r.to_dict() for r in self.recommendations],
+            "metadata": self.metadata,
         }

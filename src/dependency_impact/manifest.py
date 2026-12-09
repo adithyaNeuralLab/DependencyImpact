@@ -6,7 +6,10 @@ import importlib.metadata as importlib_metadata
 import json
 import re
 import subprocess
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    import tomli as tomllib
 from pathlib import Path
 from typing import Iterable
 

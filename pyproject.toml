@@ -44,6 +44,11 @@ dev = ["pytest>=7.0"]
 dependency-impact = "dependency_impact.cli:main"
 depimpact = "dependency_impact.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/adithyaNeuralLab/DependencyImpact"
+Repository = "https://github.com/adithyaNeuralLab/DependencyImpact"
+Issues = "https://github.com/adithyaNeuralLab/DependencyImpact/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

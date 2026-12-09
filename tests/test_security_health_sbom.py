@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from dependency_impact.compat_matrix import build_compatibility_matrix, check_python_specifier
 from dependency_impact.config import PolicyConfig
@@ -57,13 +60,23 @@ class TestSecurityHealthSbom(unittest.TestCase):
         self.assertEqual(len(matrix["combination_conflicts"]), 1)
 
     def test_license_audit(self) -> None:
+        meta = Message()
+        meta["Name"] = "packaging"
+        meta["License-Expression"] = "MIT"
+        fake_dist = SimpleNamespace(metadata=meta)
+
         deps = parse_requirements_text("packaging==24.2\n")
-        lics = audit_licenses(
-            deps,
-            policy=PolicyConfig(project_license="MIT"),
-            include_transitive=False,
-        )
+        with patch(
+            "dependency_impact.health_and_supply_chain.importlib_metadata.distribution",
+            return_value=fake_dist,
+        ):
+            lics = audit_licenses(
+                deps,
+                policy=PolicyConfig(project_license="MIT"),
+                include_transitive=False,
+            )
         self.assertEqual(len(lics), 1)
+        self.assertEqual(lics[0].spdx_id, "MIT")
         self.assertEqual(lics[0].status, "compatible")
 
 
